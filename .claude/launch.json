@@ -1,0 +1,29 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "Flask Backend",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["web.py"],
+      "port": 5000
+    },
+    {
+      "name": "Vite Frontend",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["--prefix", "frontend", "run", "dev", "--", "--host", "0.0.0.0"],
+      "port": 3000
+    },
+    {
+      "name": "vue-element-admin",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["--prefix", "vue-element-admin-master", "run", "dev"],
+      "port": 9527
+    },
+    {
+      "name": "Docker Compose (nginx:8080)",
+      "runtimeExecutable": "docker",
+      "runtimeArgs": ["compose", "up", "-d"],
+      "port": 8080
+    }
+  ]
+}

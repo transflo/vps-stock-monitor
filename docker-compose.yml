@@ -1,0 +1,39 @@
+services:
+  app:
+    build: .                       # 从本地 Dockerfile 构建（包含你的修改）
+    # image: vpslog/vps-stock-monitor  # 原始远程镜像（已注释）
+    volumes:
+      - ./vps-stock-monitor:/app/data
+    environment:
+      - PROXY_HOST=http://flaresolverr:8191
+      # [H2] Flask 内置认证（可选，在 .env 文件中设置）
+      - ADMIN_USER=${ADMIN_USER:-admin}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
+      - LOCKDOWN_DELAY=${LOCKDOWN_DELAY:-60}
+      - DISABLE_LOCKDOWN=${DISABLE_LOCKDOWN:-}
+
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    environment:
+      - LOG_LEVEL=info
+    restart: unless-stopped
+
+  nginx:
+    image: nginx:latest
+    ports:
+      - "8080:8080"
+    # [M4] 凭据从 .env 文件读取
+    environment:
+      - NGINX_USER=${NGINX_USER}
+      - NGINX_PASSWORD=${NGINX_PASSWORD}
+    volumes:
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - app
+    command: >
+      /bin/sh -c '
+      apt-get update && apt-get install -y apache2-utils &&
+      echo "[nginx] starting with basic auth" &&
+      htpasswd -cb /etc/nginx/.htpasswd $$NGINX_USER $$NGINX_PASSWORD &&
+      nginx -g "daemon off;"
+      '

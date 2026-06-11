@@ -1,0 +1,10 @@
+config.json
+data/config.json
+__pycache__
+.env
+*.pyc
+frontend/node_modules
+frontend/dist
+.idea
+.vscode
+*.7z
