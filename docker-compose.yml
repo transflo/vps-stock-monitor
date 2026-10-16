@@ -2,26 +2,53 @@ services:
   app:
     build: .                       # 从本地 Dockerfile 构建（包含你的修改）
     # image: vpslog/vps-stock-monitor  # 原始远程镜像（已注释）
+    init: true                     # 回收僵尸进程
+    ports:
+      # 默认只绑定 127.0.0.1，避免直接暴露到公网
+      - "${BIND_IP:-127.0.0.1}:${APP_PORT:-5000}:5000"
     volumes:
       - ./vps-stock-monitor:/app/data
     environment:
       - PROXY_HOST=http://flaresolverr:8191
+      - FLARESOLVERR_PROXY_HOST=app
+      - TRUST_PROXY=1
       # [H2] Flask 内置认证（可选，在 .env 文件中设置）
       - ADMIN_USER=${ADMIN_USER:-admin}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
       - LOCKDOWN_DELAY=${LOCKDOWN_DELAY:-60}
       - DISABLE_LOCKDOWN=${DISABLE_LOCKDOWN:-}
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    depends_on:
+      - flaresolverr
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
 
   flaresolverr:
     image: ghcr.io/flaresolverr/flaresolverr:latest
+    init: true                     # 回收僵尸 chrome 进程
+    shm_size: "512m"
     environment:
-      - LOG_LEVEL=info
+      - LOG_LEVEL=warning
+    tmpfs:
+      # 防止 Chromium 临时 profile 目录长期运行占满磁盘
+      - /tmp:size=256m,mode=1777
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
 
   nginx:
-    image: nginx:latest
+    image: nginx:1.27-alpine
     ports:
-      - "8080:8080"
+      # 默认只绑定 127.0.0.1，避免暴露到公网
+      - "${BIND_IP:-127.0.0.1}:${LISTEN_PORT:-8080}:8080"
     # [M4] 凭据从 .env 文件读取
     environment:
       - NGINX_USER=${NGINX_USER}
@@ -30,10 +57,25 @@ services:
       - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
     depends_on:
       - app
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
+    # 用 openssl passwd -apr1 生成 .htpasswd（不再每次启动 apt-get 安装 apache2-utils）。
+    # 设置 NGINX_USER / NGINX_PASSWORD 时启用 basic auth；NGINX_PASSWORD 为空时
+    # 生成空的 auth.inc，使 nginx 在没有 .env 的情况下也能正常启动。
     command: >
       /bin/sh -c '
-      apt-get update && apt-get install -y apache2-utils &&
-      echo "[nginx] starting with basic auth" &&
-      htpasswd -cb /etc/nginx/.htpasswd $$NGINX_USER $$NGINX_PASSWORD &&
-      nginx -g "daemon off;"
+      if [ -n "$$NGINX_PASSWORD" ]; then
+        command -v openssl >/dev/null 2>&1 || apk add --no-cache openssl >/dev/null 2>&1;
+        echo "[nginx] basic auth enabled for user: $$NGINX_USER";
+        echo "$$NGINX_USER:$$(openssl passwd -apr1 "$$NGINX_PASSWORD")" > /etc/nginx/.htpasswd;
+        printf "auth_basic \"Restricted Content\";\nauth_basic_user_file /etc/nginx/.htpasswd;\n" > /etc/nginx/conf.d/auth.inc;
+      else
+        echo "[nginx] NGINX_PASSWORD not set - starting without basic auth";
+        : > /etc/nginx/conf.d/auth.inc;
+      fi;
+      exec nginx -g "daemon off;"
       '

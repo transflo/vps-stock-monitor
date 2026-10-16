@@ -1,104 +1,36 @@
 # VPS Stock Monitor
 
+VPS Stock Monitor 是一个现代化的 VPS 库存与新品上架监控面板，采用 **Flask + Xray-core + FlareSolverr** 后端与 **React + Vite + Tailwind CSS v4 + shadcn/ui** 前端架构。
 
-VPS Stock Monitor 是一个简单的库存监控工具，支持通过配置监控多个商品，并在库存状态变化时，通过 Telegram、微信或自定义 URL 通知用户。该工具提供了一个基于 Flask 的 Web 界面，用户可以通过浏览器轻松管理配置和监控项。
+## 核心特性
 
+- **库存监控 & 批量导入**：支持单个或批量监控 WHMCS 等商家商品购买链接，支持立即单点检测与全量检测。
+- **WHMCS 新品上架监控**：自动扫描分类列表页（支持 `/store/...` 子路径、`index.php?rp=/store/...` 路由参数与 `cart.php?a=add&pid=`），发现新商品上架即时推送通知，并可一键加入库存监控。
+- **3x-ui 风格多 IP 出站代理池 + Xray-core 引擎**：
+  - 支持一键导入节点分享链接与订阅（`vless://`, `vmess://`, `trojan://`, `ss://`, `socks5://`, `http://`, `hy2://`）。
+  - 支持参照 `3x-ui` 的 `panel/outbound` 手动配置出站节点（传输协议 `tcp`/`ws`/`grpc`/`httpupgrade`/`xhttp`/`kcp`/`http`，安全层 `none`/`tls`/`reality`，`mux` 多路复用）。
+  - 内置 `Xray-core` 自动为每个出站节点分配本地入站端口并驱动代理请求。
+  - 支持 `direct_first`（直连优先）、`failover`（代理优先故障转移）、`proxy_only`、`direct_only` 路由模式，以及 `failover`、`priority`、`least_latency`、`round_robin`、`random` 选路策略与连续失败自动熔断冷却恢复。
+- **FlareSolverr + 多 IP 代理协同与 `cf_clearance` 缓存**：
+  - 遇到 Cloudflare 5 秒盾 / WAF 质询（HTTP 403/503）时自动升级至 FlareSolverr 过盾，支持复用当前活动代理节点并在失败时自动回退。
+  - 过盾成功后按域名缓存 `cf_clearance` Cookie 与 `User-Agent`（`data/cf_cache.json`），后续周期直接通过轻量 `requests` 复用，无需每轮启动无头浏览器。
+- **长期运行存储空间优化**：
+  - `last_check` 仅在内存更新，仅当库存状态或已知商品集合发生实质变化时原子写盘（`os.replace`）。
+  - `known_products` 单项容量上限 500 条、内存日志环形缓冲上限 500 条（单条 500 字符）、`cf_clearance` 缓存上限 100 条并自动过期清理。
+  - Docker 容器启用 `json-file` 日志轮转（`10m × 3`）、Nginx 关闭高频轮询 `access_log`、FlareSolverr 挂载 `/tmp` `tmpfs` 内存盘并启用 `init: true` 回收 Chromium 僵尸进程。
+- **默认本地安全绑定与安全加固**：
+  - `docker-compose.yml` 与 `web.py` 默认仅绑定 `127.0.0.1`（`127.0.0.1:8080:8080`、`127.0.0.1:5000:5000`），默认不暴露公网。
+  - 全链路 SSRF 防护（覆盖 IPv4/IPv6 私有地址段、链路本地元数据地址及最大 5 跳手动重定向逐跳校验）。
+  - 线程安全 `RLock`、CSRF Header 校验、时序安全 Basic Auth（`hmac.compare_digest`）与完整安全响应头。
 
-## 功能
-
-- **库存监控**：支持监控多个商品的库存状态，支持判断商品是否有货。
-- **新品上架监控**：支持监控多个类下商品的库存状态，一旦上新尽快通知。
-- **通知方式选择**：可以选择通过 Telegram、微信或自定义 URL 发送库存变更通知。
-- **Web 控制台**：基于 Flask 提供一个简单的 Web 控制台，用于添加、删除、暂停监控项和配置通知。
-- **定时监控**：支持定时检查商品的库存状态，并在状态变化时发送通知。
-
-## 限制
-
-暂时只支持监控 WHMCS 模板的商家（以及其他一些商家），一次只能添加一个监控项（监控链接打开后需要有 Out Of Stock 或者缺货）
-
-## 安装和配置
-
-### Docker 安装
-
-```
-docker run -v ./vps-stock-monitor:/app/data -p 5000:5000 vpslog/vps-stock-monitor
-```
-
-访问`5000`端口进行设置即可。
-
-如需配置代理或者启用密码验证，建议使用 `docker-compose` 安装
+## 快速启动（Docker Compose）
 
 ```bash
-git clone https://github.com/vpslog/vps-stock-monitor/
+git clone https://github.com/transflo/vps-stock-monitor.git
 cd vps-stock-monitor
-# nano docker-compose.yml 修改密码
-docker compose up -d
+docker compose up -d --build
 ```
 
-访问`8080`即可
-
-### 1. 安装依赖
-
-首先，克隆项目并进入项目目录：
-
-```bash
-https://github.com/vpslog/vps-stock-monitor/
-cd vps-stock-monitor
-```
-
-然后安装项目依赖：
-
-```bash
-pip install -r requirements.txt
-```
-
-### 2. 启动应用
-
-启动 Flask 应用：
-
-```bash
-python web.py
-```
-
-Flask 默认会在 `http://your-ip:5000/` 启动服务，您可以通过浏览器访问 Web 界面。将 `your-ip` 替换为您服务器的实际 IP 地址。
-
-### 3. 使用 Web 界面
-
-- 访问 `http://your-ip:5000/`，您将看到监控管理界面。
-- **添加监控**：输入商品名称和商品 URL，点击 "增加监控" 来添加一个新的监控项。
-- **删除监控**：点击 "删除" 按钮来移除商品监控。
-- **更新配置**：修改配置项后，点击 "保存配置" 更新监控频率和通知设置。
-
-### 4. 配置通知
-
-您可以选择不同的通知方式：
-
-- **Telegram**：提供 Telegram Bot Token 和 Chat ID，通过 Telegram 向指定的聊天发送库存变更通知。
-- **微信**：提供息知 KEY，向指定用户发送通知（参考 [息知](https://xz.qqoq.net/#/index/)）。
-- **自定义 URL**：提供一个自定义的通知 URL，`{message}` 参数将会替换为通知内容。
-
-### 5. 监控过程
-
-一旦监控启动，系统会定期检查商品 URL 中的库存信息。如果检测到库存状态变化，系统将通过所选的通知方式向用户发送通知。
-
----
-
-## 项目结构
-
-以下是项目的基本目录结构：
-
-```
-open-monitor/
-│
-├── README.md             # 项目说明文档
-├── config.json           # 配置文件，包含监控和通知相关参数
-├── core.py               # 核心逻辑处理，负责库存监控和通知发送
-├── requirements.txt      # 项目依赖列表
-├── templates/            # Flask 模板文件夹，存放前端页面
-├── web.py                # Flask Web 应用，负责提供前端管理界面和 API 接口
-└── __pycache__/          # Python 编译字节码缓存目录
-```
-
-## 更新日志
-
-2024.11.12: 修复调节监控频率报错，规避线程冲突，添加`docker compose`，添加绕过 cloudflare，增强适配性
+默认仅绑定本地回环地址：
+- Web 面板（经 Nginx）：`http://127.0.0.1:8080`
+- 后端直连端口：`http://127.0.0.1:5000`

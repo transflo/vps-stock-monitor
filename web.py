@@ -1,18 +1,45 @@
-from flask import Flask, request, jsonify, render_template, make_response, Response, send_from_directory
-from werkzeug.middleware.proxy_fix import ProxyFix
-from werkzeug.security import safe_join
-from core import StockMonitor
+"""Flask web application: REST API + SPA host for VPS Stock Monitor."""
+
+import html
+import hmac
 import json
+import os
 import threading
 import time
-import os
 from ipaddress import ip_address, ip_network
+
+from flask import (
+    Flask,
+    Response,
+    jsonify,
+    make_response,
+    request,
+    send_from_directory,
+)
+from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.security import safe_join
+
+from core import StockMonitor
+from proxy import (
+    MODES,
+    STRATEGIES,
+    ProxyNode,
+    parse_link,
+    parse_links,
+)
 
 # Vue 前端构建产物目录
 _DIST_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'frontend', 'dist')
 
 app = Flask(__name__, static_folder=None)   # 禁用默认 static，改用 SPA 服务
-app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)  # [H5] 信任 nginx 反向代理传来的 X-Forwarded-For
+
+# [H5] 仅在显式信任反向代理时才启用 ProxyFix（否则伪造 X-Forwarded-For 可绕过锁定）
+if os.getenv("TRUST_PROXY", "").lower() in ("1", "true", "yes"):
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
+
+# [H3] 请求体大小上限，防止内存耗尽
+app.config['MAX_CONTENT_LENGTH'] = 2 * 1024 * 1024
+
 monitor = StockMonitor()
 
 # ── 安全锁定配置 ────────────────────────────────────────────────────────────────
@@ -30,6 +57,7 @@ _PRIVATE_NETS = [
     ip_network("fc00::/7"),   # 涵盖 fd00::/8 (ULA)
 ]
 
+
 def _is_private(ip_str: str) -> bool:
     """判断 IP 是否为内网/回环地址。"""
     try:
@@ -37,6 +65,7 @@ def _is_private(ip_str: str) -> bool:
         return any(ip in net for net in _PRIVATE_NETS)
     except ValueError:
         return False
+
 
 # ── [H2] 访问认证配置 ────────────────────────────────────────────────────────────
 # 设置环境变量 ADMIN_PASSWORD 启用 HTTP Basic Auth；未设置则跳过认证（依赖内网锁定/Nginx）
@@ -50,8 +79,15 @@ _ALLOWED_CONFIG_KEYS = frozenset({
 })
 # [H4] API 响应中需脱敏的字段（仅脱敏不在设置页面展示的字段，避免破坏编辑流程）
 _SENSITIVE_KEYS = frozenset({'deepseek_api_key'})
+
+_PROXY_CONFIG_KEYS = frozenset({
+    'enabled', 'mode', 'strategy', 'allow_direct_fallback', 'cooldown_seconds',
+    'failure_threshold', 'flaresolverr_url', 'flaresolverr_use_proxy',
+})
+
 _MAX_NAME_LEN = 100    # [L3] 监控项名称最大长度
 _MAX_URL_LEN  = 2048   # [L3] URL 最大长度
+
 
 def _mask_value(value: str) -> str:
     """脱敏字符串：短值全隐藏，长值保留首尾各3个字符。"""
@@ -60,6 +96,27 @@ def _mask_value(value: str) -> str:
     if len(value) <= 6:
         return '*' * len(value)
     return value[:3] + '***' + value[-3:]
+
+
+def _is_masked_or_unchanged(submitted: str, current: str) -> bool:
+    """判断提交值是否其实是脱敏值（应保留原值）。"""
+    if not isinstance(submitted, str):
+        return False
+    if '***' in submitted:
+        return True
+    if current and submitted == _mask_value(str(current)):
+        return True
+    return False
+
+
+def _validated_url(raw: str):
+    """校验 URL，返回 (ok, error)。"""
+    try:
+        monitor.validate_stock_url(raw)
+        return True, None
+    except ValueError as e:
+        return False, str(e)
+
 
 # ────────────────────────────────────────────────────────────────────────────────
 
@@ -72,7 +129,8 @@ def _enforce_intranet_only():
         return   # 仍在宽限期，放行
     client_ip = request.remote_addr or ""
     if not _is_private(client_ip):
-        html = f"""<!DOCTYPE html>
+        safe_ip = html.escape(client_ip)
+        body = f"""<!DOCTYPE html>
 <html lang="zh"><head><meta charset="UTF-8"><title>访问受限 403</title>
 <style>
   *{{box-sizing:border-box;margin:0;padding:0}}
@@ -92,11 +150,11 @@ def _enforce_intranet_only():
   <div class="icon">🔒</div>
   <h1>公网访问已关闭</h1>
   <p>系统启动超过 <b>{LOCKDOWN_DELAY}</b> 秒后已自动锁定，<br>仅允许通过 <b>内网地址</b> 访问本面板。</p>
-  <p class="tip">您的 IP：<span class="badge">{client_ip}</span></p>
+  <p class="tip">您的 IP：<span class="badge">{safe_ip}</span></p>
   <p class="tip">如需重新开放，请设置环境变量 <code>DISABLE_LOCKDOWN=1</code> 后重启服务。</p>
 </div>
 </body></html>"""
-        return make_response(html, 403)
+        return make_response(body, 403)
 
 
 @app.before_request
@@ -108,7 +166,8 @@ def _require_auth():
     if request.path == '/api/security/status':
         return
     auth = request.authorization
-    if auth and auth.username == ADMIN_USER and auth.password == ADMIN_PASSWORD:
+    if (auth and auth.username == ADMIN_USER
+            and hmac.compare_digest(str(auth.password or ""), ADMIN_PASSWORD)):
         return  # 认证通过
     # 返回 401，触发浏览器原生 Basic Auth 对话框
     return make_response(
@@ -138,11 +197,25 @@ def _add_security_headers(response):
         "script-src 'self'; "
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
         "img-src 'self' data: https:; "
-        "font-src 'self' https://fonts.gstatic.com; "
+        "font-src 'self' data: https://fonts.gstatic.com; "
         "connect-src 'self'"
     )
     return response
 
+
+@app.errorhandler(404)
+def _not_found(err):
+    if request.path.startswith('/api/'):
+        return jsonify({"status": "error", "message": "接口不存在"}), 404
+    return err
+
+
+@app.errorhandler(413)
+def _too_large(err):
+    return jsonify({"status": "error", "message": "请求体过大"}), 413
+
+
+# ── 安全状态 ─────────────────────────────────────────────────────────────────────
 
 @app.route('/api/security/status')
 def security_status():
@@ -156,21 +229,30 @@ def security_status():
         "elapsed":        int(elapsed),
         "remaining":      round(remaining, 1),
         "lockdown_delay": LOCKDOWN_DELAY,
+        "auth_enabled":   bool(ADMIN_PASSWORD),
     })
 
 
-@app.route('/api/logs')
+# ── 日志 ─────────────────────────────────────────────────────────────────────────
+
+@app.route('/api/logs', methods=['GET', 'DELETE'])
 def api_logs():
-    """返回监控日志，支持增量拉取。?since=<id> 只返回 id 更大的条目。"""
+    """GET 返回监控日志（支持 ?since=<id> 增量拉取）；DELETE 清空日志。"""
+    if request.method == 'DELETE':
+        cleared = monitor.clear_logs()
+        return jsonify({"status": "success", "message": f"已清空 {cleared} 条日志"})
     since = request.args.get('since', 0, type=int)
     entries = monitor.get_logs_since(since)
     return jsonify(entries)
 
 
+# ── 配置 ─────────────────────────────────────────────────────────────────────────
+
 @app.route('/api/config/export')
 def config_export():
     """导出完整配置文件"""
-    config_json = json.dumps(monitor.config, indent=4, ensure_ascii=False)
+    with monitor._config_lock:
+        config_json = json.dumps(monitor.config, indent=2, ensure_ascii=False)
     return Response(
         config_json,
         mimetype='application/json',
@@ -185,20 +267,47 @@ def config_import():
         if 'file' in request.files:
             data = json.load(request.files['file'])
         else:
-            data = request.json
+            data = request.get_json(silent=True)
 
         if not isinstance(data, dict):
             return jsonify({"status": "error", "message": "配置格式无效，必须为 JSON 对象"}), 400
         if 'config' not in data or not isinstance(data['config'], dict):
             return jsonify({"status": "error", "message": "缺少 config 段或格式错误"}), 400
 
-        # 确保必要键存在
-        if 'stock' not in data:
+        if not isinstance(data.get('stock'), dict):
             data['stock'] = {}
-        if 'watch' not in data:
+        if not isinstance(data.get('watch'), dict):
             data['watch'] = {}
 
-        monitor.config = data
+        # [H1] 校验所有 URL
+        for section in ('stock', 'watch'):
+            for name, item in list(data[section].items()):
+                if not isinstance(item, dict):
+                    return jsonify({"status": "error",
+                                    "message": f"{section}.{name} 格式错误"}), 400
+                url = item.get('url')
+                if not url:
+                    return jsonify({"status": "error",
+                                    "message": f"{section}.{name} 缺少 url"}), 400
+                ok, err = _validated_url(str(url))
+                if not ok:
+                    return jsonify({"status": "error",
+                                    "message": f"{section}.{name} URL 不合法: {err}"}), 400
+
+        custom_url = data['config'].get('custom_url')
+        if custom_url:
+            ok, err = _validated_url(str(custom_url))
+            if not ok:
+                return jsonify({"status": "error",
+                                "message": f"custom_url 不合法: {err}"}), 400
+
+        # 保留 proxy 段（导入文件通常不含）
+        if not isinstance(data.get('proxy'), dict):
+            with monitor._config_lock:
+                data['proxy'] = monitor.config.get('proxy', {})
+
+        with monitor._config_lock:
+            monitor.config = data
         monitor.save_config()
         monitor.reload()
         return jsonify({"status": "success", "message": "配置已导入并生效"})
@@ -207,30 +316,13 @@ def config_import():
     except Exception as e:
         return jsonify({"status": "error", "message": f"导入失败: {e}"}), 500
 
-# ── SPA 静态文件服务 ──────────────────────────────────────────────────────────────
-
-@app.route('/')
-def serve_index():
-    """SPA 入口"""
-    if os.path.isdir(_DIST_DIR):
-        return send_from_directory(_DIST_DIR, 'index.html')
-    return '<h1>Frontend not built</h1><p>Run <code>cd frontend && npm run build</code></p>', 404
-
-@app.route('/<path:path>')
-def serve_static(path):
-    """优先服务静态文件，找不到则回退到 index.html（SPA 客户端路由）"""
-    if os.path.isdir(_DIST_DIR):
-        safe_path = safe_join(_DIST_DIR, path)
-        if safe_path and os.path.isfile(safe_path):
-            return send_from_directory(_DIST_DIR, path)
-        return send_from_directory(_DIST_DIR, 'index.html')
-    return '', 404
-
 
 @app.route('/api/config', methods=['GET', 'POST'])
 def config():
     if request.method == 'POST':
-        data = request.json or {}
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify({"status": "error", "message": "请求体必须为 JSON 对象"}), 400
 
         # [H3] 白名单过滤：只保留已知安全的字段，拒绝任意键注入
         clean = {k: v for k, v in data.items() if k in _ALLOWED_CONFIG_KEYS}
@@ -246,63 +338,83 @@ def config():
         if 'notice_type' in clean and clean['notice_type'] not in ('telegram', 'wechat', 'custom'):
             return jsonify({"status": "error", "message": "notice_type 无效"}), 400
 
-        monitor.config['config'] = clean
+        # [H1] custom_url SSRF 校验
+        if clean.get('custom_url'):
+            ok, err = _validated_url(str(clean['custom_url']))
+            if not ok:
+                return jsonify({"status": "error", "message": f"custom_url 不合法: {err}"}), 400
+
+        # [修复] 合并更新 + 脱敏值回传保护（含 *** 或等于掩码值时保留原密钥）
+        with monitor._config_lock:
+            current = monitor.config.setdefault('config', {})
+            merged = {}
+            for k, v in clean.items():
+                cur = current.get(k, '')
+                if isinstance(v, str) and _is_masked_or_unchanged(v, cur):
+                    continue  # 保留原值
+                merged[k] = v
+            current.update(merged)
         monitor.save_config()
         monitor.reload()
         return jsonify({"status": "success", "message": "Config updated"})
     else:
-        cfg = dict(monitor.config['config'])
+        with monitor._config_lock:
+            cfg = dict(monitor.config.get('config', {}))
         for k in _SENSITIVE_KEYS:
             if k in cfg:
                 cfg[k] = _mask_value(str(cfg[k]))
         return jsonify(cfg)
 
 
+# ── 库存监控项 ───────────────────────────────────────────────────────────────────
+
 @app.route('/api/stocks/bulk', methods=['POST'])
 def stocks_bulk():
     """批量添加监控项，接受 [{name, url}, ...] 列表"""
-    items = request.json
+    items = request.get_json(silent=True)
     if not isinstance(items, list):
         return jsonify({"status": "error", "message": "请求体必须为数组"}), 400
 
     added   = []
     skipped = []
     failed  = []
-    # 已占用名称集合（包含已有监控项 + 当前批次已添加的）
-    used_names = set(monitor.config['stock'].keys())
+    with monitor._config_lock:
+        used_names = set(monitor.config['stock'].keys())
 
-    for item in items:
-        name = str(item.get('name', '')).strip()
-        url  = str(item.get('url',  '')).strip()
+        for item in items:
+            if not isinstance(item, dict):
+                failed.append({"name": "", "reason": "条目格式错误"})
+                continue
+            name = str(item.get('name', '')).strip()
+            url  = str(item.get('url',  '')).strip()
 
-        # [L3] 基本校验与长度限制
-        if not name or not url:
-            failed.append({"name": name, "reason": "名称或 URL 为空"})
-            continue
-        if len(name) > _MAX_NAME_LEN:
-            failed.append({"name": name, "reason": f"名称超过 {_MAX_NAME_LEN} 字符"})
-            continue
-        if len(url) > _MAX_URL_LEN:
-            failed.append({"name": name, "reason": f"URL 超过 {_MAX_URL_LEN} 字符"})
-            continue
+            # [L3] 基本校验与长度限制
+            if not name or not url:
+                failed.append({"name": name, "reason": "名称或 URL 为空"})
+                continue
+            if len(name) > _MAX_NAME_LEN:
+                failed.append({"name": name, "reason": f"名称超过 {_MAX_NAME_LEN} 字符"})
+                continue
+            if len(url) > _MAX_URL_LEN:
+                failed.append({"name": name, "reason": f"URL 超过 {_MAX_URL_LEN} 字符"})
+                continue
 
-        # [H1] SSRF 防护：校验 URL 安全性
-        try:
-            monitor.validate_stock_url(url)
-        except ValueError as e:
-            failed.append({"name": name, "reason": str(e)})
-            continue
+            # [H1] SSRF 防护：校验 URL 安全性
+            ok, err = _validated_url(url)
+            if not ok:
+                failed.append({"name": name, "reason": err})
+                continue
 
-        # ── 名称去重：同域名多个链接自动加后缀 ──
-        final_name = name
-        counter = 1
-        while final_name in used_names:
-            counter += 1
-            final_name = f"{name}-{counter}"
+            # ── 名称去重：同域名多个链接自动加后缀 ──
+            final_name = name
+            counter = 1
+            while final_name in used_names:
+                counter += 1
+                final_name = f"{name}-{counter}"
 
-        monitor.config['stock'][final_name] = {"url": url, "status": False}
-        used_names.add(final_name)
-        added.append(final_name)
+            monitor.config['stock'][final_name] = {"url": url, "status": False}
+            used_names.add(final_name)
+            added.append(final_name)
 
     if added:
         monitor.save_config()
@@ -319,7 +431,7 @@ def stocks_bulk():
 @app.route('/api/stocks', methods=['GET', 'POST', 'DELETE'])
 def stocks():
     if request.method == 'POST':
-        data       = request.json or {}
+        data       = request.get_json(silent=True) or {}
         stock_name = str(data.get('name', '')).strip()
         url        = str(data.get('url',  '')).strip()
 
@@ -334,36 +446,68 @@ def stocks():
             return jsonify({"status": "error", "message": f"URL 长度不能超过 {_MAX_URL_LEN} 字符"}), 400
 
         # [H1] SSRF 防护：校验 URL 安全性
-        try:
-            monitor.validate_stock_url(url)
-        except ValueError as e:
-            return jsonify({"status": "error", "message": f"URL 不合法: {e}"}), 400
+        ok, err = _validated_url(url)
+        if not ok:
+            return jsonify({"status": "error", "message": f"URL 不合法: {err}"}), 400
 
-        monitor.config['stock'][stock_name] = {"url": url, "status": False}
+        with monitor._config_lock:
+            monitor.config['stock'][stock_name] = {"url": url, "status": False}
         monitor.save_config()
         return jsonify({"status": "success", "message": f"Stock '{stock_name}' added"})
 
     elif request.method == 'DELETE':
-        stock_name = (request.json or {}).get('name', '')
-        if stock_name in monitor.config['stock']:
-            del monitor.config['stock'][stock_name]
+        stock_name = (request.get_json(silent=True) or {}).get('name', '')
+        with monitor._config_lock:
+            if stock_name in monitor.config['stock']:
+                del monitor.config['stock'][stock_name]
+                found = True
+            else:
+                found = False
+        if found:
             monitor.save_config()
             return jsonify({"status": "success", "message": f"Stock '{stock_name}' deleted"})
         return jsonify({"status": "error", "message": f"Stock '{stock_name}' not found"}), 404
 
     else:
-        stock_list = [
-            {"name": name, "url": details["url"], "status": details["status"]}
-            for name, details in monitor.config['stock'].items()
-        ]
+        with monitor._config_lock:
+            stock_list = [
+                {"name": name,
+                 "url": details.get("url"),
+                 "status": details.get("status", False)}
+                for name, details in monitor.config['stock'].items()
+            ]
         return jsonify(stock_list)
 
+
+@app.route('/api/stocks/check', methods=['POST'])
+def stocks_check():
+    """立即检查单个库存项（body {name}）或全部库存项。"""
+    data = request.get_json(silent=True) or {}
+    name = str(data.get('name', '')).strip()
+
+    results = {}
+    if name:
+        with monitor._config_lock:
+            exists = name in monitor.config.get('stock', {})
+        if not exists:
+            return jsonify({"status": "error", "message": f"'{name}' 不存在"}), 404
+        results[name] = monitor.check_stock_now(name)
+    else:
+        with monitor._config_lock:
+            names = list(monitor.config.get('stock', {}).keys())
+        for n in names:
+            results[n] = monitor.check_stock_now(n)
+
+    return jsonify({"status": "success", "results": results})
+
+
+# ── 新品监控项 ───────────────────────────────────────────────────────────────────
 
 @app.route('/api/watch', methods=['GET', 'POST', 'DELETE'])
 def watch():
     """新品监控 CRUD"""
     if request.method == 'POST':
-        data = request.json or {}
+        data = request.get_json(silent=True) or {}
         name = str(data.get('name', '')).strip()
         url  = str(data.get('url',  '')).strip()
 
@@ -374,51 +518,297 @@ def watch():
         if len(url) > _MAX_URL_LEN:
             return jsonify({"status": "error", "message": f"URL 长度不能超过 {_MAX_URL_LEN} 字符"}), 400
 
-        try:
-            monitor.validate_stock_url(url)
-        except ValueError as e:
-            return jsonify({"status": "error", "message": f"URL 不合法: {e}"}), 400
+        ok, err = _validated_url(url)
+        if not ok:
+            return jsonify({"status": "error", "message": f"URL 不合法: {err}"}), 400
 
-        if 'watch' not in monitor.config:
-            monitor.config['watch'] = {}
+        with monitor._config_lock:
+            monitor.config.setdefault('watch', {})
+            if name in monitor.config['watch']:
+                return jsonify({"status": "error", "message": f"'{name}' 已存在"}), 400
 
-        if name in monitor.config['watch']:
-            return jsonify({"status": "error", "message": f"'{name}' 已存在"}), 400
-
-        monitor.config['watch'][name] = {
-            "url": url,
-            "known_products": {},
-            "initialized": False,
-            "last_check": None,
-        }
+            monitor.config['watch'][name] = {
+                "url": url,
+                "known_products": {},
+                "initialized": False,
+                "last_check": None,
+            }
         monitor.save_config()
-        return jsonify({"status": "success", "message": f"新品监控 '{name}' 已添加，下次检测时首次扫描"})
+        monitor.trigger_check_now()
+        return jsonify({"status": "success", "message": f"新品监控 '{name}' 已添加，正在首次扫描"})
 
     elif request.method == 'DELETE':
-        name = (request.json or {}).get('name', '')
-        watch = monitor.config.get('watch', {})
-        if name in watch:
-            del watch[name]
+        name = (request.get_json(silent=True) or {}).get('name', '')
+        with monitor._config_lock:
+            watch_map = monitor.config.get('watch', {})
+            if name in watch_map:
+                del watch_map[name]
+                found = True
+            else:
+                found = False
+        if found:
             monitor.save_config()
             return jsonify({"status": "success", "message": f"新品监控 '{name}' 已删除"})
         return jsonify({"status": "error", "message": f"'{name}' 不存在"}), 404
 
     else:  # GET
-        watch = monitor.config.get('watch', {})
-        result = []
-        for name, item in watch.items():
-            known = item.get('known_products', {})
-            result.append({
-                "name": name,
-                "url": item['url'],
-                "product_count": len(known),
-                "initialized": item.get('initialized', False),
-                "last_check": item.get('last_check'),
-            })
+        with monitor._config_lock:
+            watch_map = monitor.config.get('watch', {})
+            result = []
+            for name, item in watch_map.items():
+                known = item.get('known_products') or {}
+                result.append({
+                    "name": name,
+                    "url": item.get('url'),
+                    "product_count": len(known),
+                    "known_products": known,
+                    "initialized": item.get('initialized', False),
+                    "last_check": item.get('last_check'),
+                })
         return jsonify(result)
 
 
+@app.route('/api/watch/check', methods=['POST'])
+def watch_check():
+    """立即扫描单个新品监控项（body {name}）或全部，返回当前商品列表。"""
+    data = request.get_json(silent=True) or {}
+    name = str(data.get('name', '')).strip()
+
+    results = {}
+    if name:
+        with monitor._config_lock:
+            exists = name in monitor.config.get('watch', {})
+        if not exists:
+            return jsonify({"status": "error", "message": f"'{name}' 不存在"}), 404
+        results[name] = monitor.scan_watch_item(name) or {}
+    else:
+        with monitor._config_lock:
+            names = list(monitor.config.get('watch', {}).keys())
+        for n in names:
+            results[n] = monitor.scan_watch_item(n) or {}
+
+    return jsonify({"status": "success", "results": results})
+
+
+# ── 监控线程控制 ─────────────────────────────────────────────────────────────────
+
+@app.route('/api/monitor/check-now', methods=['POST'])
+def monitor_check_now():
+    """立即唤醒监控线程执行一轮检测。"""
+    monitor.trigger_check_now()
+    return jsonify({"status": "success", "message": "已触发立即检测"})
+
+
+# ── 代理池 ───────────────────────────────────────────────────────────────────────
+
+@app.route('/api/proxy/status')
+def proxy_status():
+    with monitor._config_lock:
+        cfg = dict(monitor.config.get('proxy', {}))
+    pool_status = monitor.pool.get_status() if monitor.pool else None
+    return jsonify({
+        "status": "success",
+        "config": {k: v for k, v in cfg.items() if k != 'nodes'},
+        "node_count": len(cfg.get('nodes') or []),
+        "pool": pool_status,
+        "fetcher": monitor.fetcher.get_status() if monitor.fetcher else None,
+    })
+
+
+@app.route('/api/proxy/config', methods=['POST'])
+def proxy_config():
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"status": "error", "message": "请求体必须为 JSON 对象"}), 400
+
+    clean = {k: v for k, v in data.items() if k in _PROXY_CONFIG_KEYS}
+    if 'mode' in clean and clean['mode'] not in MODES:
+        return jsonify({"status": "error", "message": f"mode 无效，可选: {list(MODES)}"}), 400
+    if 'strategy' in clean and clean['strategy'] not in STRATEGIES:
+        return jsonify({"status": "error", "message": f"strategy 无效，可选: {list(STRATEGIES)}"}), 400
+    if 'cooldown_seconds' in clean:
+        try:
+            clean['cooldown_seconds'] = max(0, int(clean['cooldown_seconds']))
+        except (TypeError, ValueError):
+            return jsonify({"status": "error", "message": "cooldown_seconds 必须为整数"}), 400
+    if 'failure_threshold' in clean:
+        try:
+            clean['failure_threshold'] = max(1, int(clean['failure_threshold']))
+        except (TypeError, ValueError):
+            return jsonify({"status": "error", "message": "failure_threshold 必须为整数"}), 400
+    for k in ('enabled', 'allow_direct_fallback', 'flaresolverr_use_proxy'):
+        if k in clean:
+            clean[k] = bool(clean[k])
+    if clean.get('flaresolverr_url'):
+        ok, err = _validated_url(str(clean['flaresolverr_url']))
+        if not ok:
+            return jsonify({"status": "error", "message": f"flaresolverr_url 不合法: {err}"}), 400
+
+    with monitor._config_lock:
+        monitor.config.setdefault('proxy', {}).update(clean)
+    monitor.sync_proxy_runtime(restart_xray=True)
+    monitor.save_config()
+    return jsonify({"status": "success", "message": "代理配置已更新"})
+
+
+@app.route('/api/proxy/nodes', methods=['GET', 'POST'])
+def proxy_nodes():
+    if request.method == 'POST':
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"status": "error", "message": "节点配置必须为 JSON 对象"}), 400
+        try:
+            node = monitor.add_proxy_node(data)
+        except Exception as e:
+            return jsonify({"status": "error", "message": f"节点解析失败: {e}"}), 400
+        return jsonify({"status": "success", "message": "节点已添加", "node": node.to_dict()})
+
+    nodes = monitor.pool.all_nodes() if monitor.pool else []
+    return jsonify([n.to_dict() for n in nodes])
+
+
+@app.route('/api/proxy/nodes/<node_id>', methods=['PUT', 'DELETE'])
+def proxy_node_detail(node_id):
+    if request.method == 'PUT':
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify({"status": "error", "message": "节点配置必须为 JSON 对象"}), 400
+        node = monitor.update_proxy_node(node_id, data)
+        if node is None:
+            return jsonify({"status": "error", "message": "节点不存在或数据无效"}), 404
+        return jsonify({"status": "success", "message": "节点已更新", "node": node.to_dict()})
+
+    removed = monitor.remove_proxy_node(node_id)
+    if not removed:
+        return jsonify({"status": "error", "message": "节点不存在"}), 404
+    return jsonify({"status": "success", "message": "节点已删除"})
+
+
+@app.route('/api/proxy/parse', methods=['POST'])
+def proxy_parse():
+    """解析分享链接 / 订阅（不保存），返回节点列表。"""
+    data = request.get_json(silent=True) or {}
+    text = data.get('text') or data.get('link') or data.get('links') or data.get('subscription') or ''
+    if isinstance(text, list):
+        text = '\n'.join(str(t) for t in text)
+    text = str(text).strip()
+    if not text:
+        return jsonify({"status": "error", "message": "缺少链接内容"}), 400
+
+    if '\n' not in text and '://' in text:
+        try:
+            node = parse_link(text, source='link')
+            nodes = [node]
+        except Exception as e:
+            return jsonify({"status": "error", "message": f"解析失败: {e}"}), 400
+    else:
+        nodes = parse_links(text, source='subscription', dedupe=True)
+
+    return jsonify({
+        "status": "success",
+        "count": len(nodes),
+        "nodes": [n.to_manual() for n in nodes],
+    })
+
+
+@app.route('/api/proxy/nodes/import', methods=['POST'])
+def proxy_nodes_import():
+    """批量导入分享链接 / 订阅并保存。"""
+    data = request.get_json(silent=True) or {}
+    text = data.get('text') or data.get('links') or data.get('subscription') or ''
+    if isinstance(text, list):
+        text = '\n'.join(str(t) for t in text)
+    text = str(text).strip()
+    if not text:
+        return jsonify({"status": "error", "message": "缺少链接内容"}), 400
+
+    nodes = parse_links(text, source='subscription', dedupe=True)
+    if not nodes:
+        return jsonify({"status": "error", "message": "未解析出任何节点"}), 400
+
+    added = 0
+    with monitor._config_lock:
+        lst = monitor.config.setdefault('proxy', {}).setdefault('nodes', [])
+        existing = {nd.get('id') for nd in lst if isinstance(nd, dict)}
+        for n in nodes:
+            if n.id in existing:
+                continue
+            lst.append(n.to_dict())
+            existing.add(n.id)
+            added += 1
+    monitor.sync_proxy_runtime()
+    monitor.save_config()
+    return jsonify({"status": "success", "message": f"已导入 {added} 个节点",
+                    "count": added, "parsed": len(nodes)})
+
+
+@app.route('/api/proxy/nodes/<node_id>/test', methods=['POST'])
+def proxy_node_test(node_id):
+    if monitor.pool is None:
+        return jsonify({"status": "error", "message": "代理池未初始化"}), 500
+    result = monitor.pool.test_node(node_id)
+    return jsonify({"status": "success" if result.get('ok') else "error", "result": result})
+
+
+@app.route('/api/proxy/test-all', methods=['POST'])
+def proxy_test_all():
+    if monitor.pool is None:
+        return jsonify({"status": "error", "message": "代理池未初始化"}), 500
+    results = monitor.pool.test_all_nodes()
+    return jsonify({"status": "success", "results": results})
+
+
+@app.route('/api/proxy/xray/restart', methods=['POST'])
+def proxy_xray_restart():
+    monitor.sync_proxy_runtime(restart_xray=True)
+    xray_status = monitor.xray.get_status() if monitor.xray else None
+    return jsonify({"status": "success", "message": "Xray 已重启", "xray": xray_status})
+
+
+# ── 系统 / 存储 ──────────────────────────────────────────────────────────────────
+
+@app.route('/api/system/storage')
+def system_storage():
+    return jsonify(monitor.get_storage_stats())
+
+
+@app.route('/api/system/cleanup', methods=['POST'])
+def system_cleanup():
+    data = request.get_json(silent=True) or {}
+    clear_logs = bool(data.get('clear_logs', False))
+    clear_cf = bool(data.get('clear_cf_cache', False))
+    removed = monitor.cleanup_storage(clear_logs=clear_logs, clear_cf_cache=clear_cf)
+    return jsonify({"status": "success", "removed": removed,
+                    "storage": monitor.get_storage_stats()})
+
+
+# ── SPA 静态文件服务 ──────────────────────────────────────────────────────────────
+
+@app.route('/')
+def serve_index():
+    """SPA 入口"""
+    if os.path.isdir(_DIST_DIR):
+        return send_from_directory(_DIST_DIR, 'index.html')
+    return '<h1>Frontend not built</h1><p>Run <code>cd frontend && npm run build</code></p>', 404
+
+
+@app.route('/<path:path>')
+def serve_static(path):
+    """优先服务静态文件，找不到则回退到 index.html（SPA 客户端路由）"""
+    if path.startswith('api/'):
+        return jsonify({"status": "error", "message": "接口不存在"}), 404
+    if os.path.isdir(_DIST_DIR):
+        safe_path = safe_join(_DIST_DIR, path)
+        if safe_path and os.path.isfile(safe_path):
+            return send_from_directory(_DIST_DIR, path)
+        return send_from_directory(_DIST_DIR, 'index.html')
+    return '', 404
+
+
 if __name__ == '__main__':
+    HOST = os.getenv("HOST", "127.0.0.1")
+    PORT = int(os.getenv("PORT", "5000"))
+
     if ADMIN_PASSWORD:
         print(f"[认证] HTTP Basic Auth 已启用，用户名: {ADMIN_USER}")
     else:
@@ -427,4 +817,4 @@ if __name__ == '__main__':
     thread = threading.Thread(target=monitor.start_monitoring)
     thread.daemon = True  # 设置为后台线程，主线程退出时自动退出
     thread.start()
-    app.run(debug=False, host='0.0.0.0')
+    app.run(debug=False, host=HOST, port=PORT)

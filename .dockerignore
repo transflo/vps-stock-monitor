@@ -1,6 +1,11 @@
-config.json
-data/config.json
-__pycache__
+.git
+.claude
+data/
+vps-stock-monitor/
+__pycache__/
+*.pyc
 frontend/node_modules
 frontend/dist
 .env
+*.log
+*.7z

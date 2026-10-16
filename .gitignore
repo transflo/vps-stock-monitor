@@ -1,10 +1,11 @@
-config.json
-data/config.json
-__pycache__
-.env
+.git
+.claude
+data/
+vps-stock-monitor/
+__pycache__/
 *.pyc
 frontend/node_modules
 frontend/dist
-.idea
-.vscode
+.env
+*.log
 *.7z
